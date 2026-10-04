@@ -1,6 +1,6 @@
 # Cooling Failover
 
-Cooling Failover is repository 31 of the Data Center Control Plane (DCCP). It is the
+Cooling Failover is the
 failover orchestration layer for facility cooling: it decides which alternate cooling
 source arrangement is eligible to assume service, governs the transition, tracks
 degraded operation, and decides when service may return to the primary arrangement.

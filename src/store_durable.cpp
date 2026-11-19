@@ -227,10 +227,16 @@ Result<CommitSequence> DurableStore::append(RecordType type, std::span<const std
   last_commit_ = sequence;
   wal_write_offset_ = offset + frame.size();
   ++wal_records_;
+  // records() is every record after the snapshot, not only the records read
+  // when the store was opened: a state rebuilt from it must hold this commit.
+  records_.emplace_back(type, std::vector<std::uint8_t>(payload.begin(), payload.end()));
   ++commits_since_guard_;
   if (options_.rollback_guard_every != 0 &&
       commits_since_guard_ >= options_.rollback_guard_every) {
-    CF_TRY(publish_guard());
+    // The record is committed. A guard that cannot be published now (a reader
+    // holds it) does not turn the commit into a failure: the count is kept, so
+    // the next commit publishes the guard that is owed.
+    (void)publish_guard();
   }
   return last_commit_;
 }
@@ -248,25 +254,65 @@ Result<void> DurableStore::checkpoint(std::span<const std::uint8_t> payload) {
   const std::filesystem::path snapshot_path = directory_ / kSnapshotName;
   const std::filesystem::path snapshot_temp = detail::temporary_path(directory_, L"snapshot");
 
+  // The snapshot is staged, verified and published while the write-ahead log
+  // stays open: a failure up to here changes nothing, and the store keeps
+  // accepting commits.
+  const auto publish_snapshot = [&]() -> Result<void> {
+    CF_TRY(detail::write_file_bytes(snapshot_temp, snapshot_bytes));
+    CF_TRY_ASSIGN(readback, detail::read_file_bytes(snapshot_temp));
+    if (readback != snapshot_bytes) {
+      return Status::error(ErrorCode::StoreIoError, "snapshot read-back verification failed");
+    }
+    // Publication point of the state snapshot.
+    return detail::atomic_replace_path(snapshot_temp, snapshot_path);
+  };
+  const Result<void> published = publish_snapshot();
+  if (!published.has_value()) {
+    std::error_code ignored;
+    std::filesystem::remove(snapshot_temp, ignored);
+    return published.status();
+  }
+  // The published snapshot supersedes every record of the log, and the replay
+  // view follows it.
+  snapshot_payload_.assign(payload.begin(), payload.end());
+  snapshot_loaded_ = true;
+  recovery_.snapshot_commit = last_commit_;
+  recovery_.snapshot_loaded = true;
+  records_.clear();
+
+  // The log is replaced by an empty one. When that fails the old log stays in
+  // place: its records are at or below the snapshot commit, which a load
+  // skips, and appends continue after them.
+  const std::filesystem::path wal_path = directory_ / kWalName;
+  const std::filesystem::path wal_temp = detail::temporary_path(directory_, L"wal");
+  const Result<void> staged =
+      detail::write_file_bytes(wal_temp, detail::make_wal_header_bytes(domain_));
+  if (!staged.has_value()) {
+    std::error_code ignored;
+    std::filesystem::remove(wal_temp, ignored);
+    return staged.status();
+  }
   // The write-ahead log must not be open while its file is replaced.
   std::fclose(wal_);
   wal_ = nullptr;
-
-  CF_TRY(detail::write_file_bytes(snapshot_temp, snapshot_bytes));
-  CF_TRY_ASSIGN(readback, detail::read_file_bytes(snapshot_temp));
-  if (readback != snapshot_bytes) {
-    return Status::error(ErrorCode::StoreIoError, "snapshot read-back verification failed");
+  const Result<void> replaced = detail::atomic_replace_path(wal_temp, wal_path);
+  if (!replaced.has_value()) {
+    std::error_code ignored;
+    std::filesystem::remove(wal_temp, ignored);
   }
-  // Publication point of the state snapshot.
-  CF_TRY(detail::atomic_replace_path(snapshot_temp, snapshot_path));
-
-  const std::filesystem::path wal_path = directory_ / kWalName;
-  const std::filesystem::path wal_temp = detail::temporary_path(directory_, L"wal");
-  CF_TRY(detail::write_file_bytes(wal_temp, detail::make_wal_header_bytes(domain_)));
-  CF_TRY(detail::atomic_replace_path(wal_temp, wal_path));
 
   CF_TRY_ASSIGN(wal_file, detail::open_file_for_update(wal_path));
   wal_ = wal_file;
+  if (!replaced.has_value()) {
+#ifdef _WIN32
+    if (::_fseeki64(wal_, static_cast<__int64>(wal_write_offset_), SEEK_SET) != 0) {
+#else
+    if (::fseeko(wal_, static_cast<off_t>(wal_write_offset_), SEEK_SET) != 0) {
+#endif
+      return Status::error(ErrorCode::StoreIoError, "write-ahead log could not be positioned");
+    }
+    return replaced.status();
+  }
 #ifdef _WIN32
   if (::_fseeki64(wal_, 0, SEEK_END) != 0) {
 #else
@@ -276,10 +322,6 @@ Result<void> DurableStore::checkpoint(std::span<const std::uint8_t> payload) {
   }
   wal_write_offset_ = detail::kWalHeaderBytes;
   wal_records_ = 0;
-  snapshot_payload_.assign(payload.begin(), payload.end());
-  snapshot_loaded_ = true;
-  recovery_.snapshot_commit = last_commit_;
-  recovery_.snapshot_loaded = true;
   commits_since_guard_ = 0;
   CF_TRY(publish_guard());
   return Result<void>();

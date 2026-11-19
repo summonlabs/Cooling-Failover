@@ -2,10 +2,13 @@
 #include "harness.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using namespace cooling_failover;
@@ -33,6 +36,30 @@ std::filesystem::path wal_path(const std::filesystem::path& root, FailoverDomain
     name.push_back(kDigits[(domain.value() >> shift) & 0xFU]);
   }
   return canonical / name / "wal.log";
+}
+
+std::filesystem::path store_file(const std::filesystem::path& root, FailoverDomainId domain,
+                                 const char* name) {
+  return wal_path(root, domain).parent_path() / name;
+}
+
+/// Opens a harness whose store carries explicit options.
+cooling_failover::Result<std::unique_ptr<cf_test::DomainHarness>> open_with_store_options(
+    const std::filesystem::path& root, synthetic::SyntheticSpec spec, StoreOptions store) {
+  const FailoverDomainId domain = spec.domain;
+  auto harness = std::make_unique<cf_test::DomainHarness>(root, std::move(spec));
+  OrchestratorOptions options;
+  options.store = std::move(store);
+  options.store.root = root;
+  CF_TRY_ASSIGN(orchestrator, CoolingFailoverOrchestrator::open(options, domain));
+  orchestrator->set_control_runtime(OwnerSystem::AirflowControl, &harness->airflow);
+  orchestrator->set_control_runtime(OwnerSystem::LiquidCoolingControl, &harness->liquid);
+  harness->orchestrator = std::move(orchestrator);
+  harness->airflow.set_generations(harness->facility.spec().topology_generation,
+                                   harness->facility.spec().capacity_generation);
+  harness->liquid.set_generations(harness->facility.spec().topology_generation,
+                                  harness->facility.spec().capacity_generation);
+  return harness;
 }
 
 void restore_directory(const std::filesystem::path& from, const std::filesystem::path& to) {
@@ -156,6 +183,149 @@ CF_TEST(Persistence, CheckpointPreservesStateAndCommit) {
                                                            synthetic::two_group_plant(domain)));
   CF_CHECK_EQ(reopened->orchestrator->state().last_commit.value(), commit + 1);
   CF_CHECK(reopened->orchestrator->recovery().snapshot_loaded);
+}
+
+CF_TEST(Persistence, ARefusedCommitKeepsEveryEarlierCommit) {
+  cf_test::TempDir dir("persist-refused");
+  const FailoverDomainId domain = FailoverDomainId::from_value(48);
+  CF_ASSIGN_OR_FAIL(built, build_store(dir.root(), domain, 3));
+  const std::uint64_t commit = built;
+
+  std::string after_refusal;
+  {
+    // The log may hold two more records: the third commit of this session is
+    // refused by the record bound.
+    StoreOptions store;
+    store.max_records = commit + 2;
+    CF_ASSIGN_OR_FAIL(harness, open_with_store_options(dir.root(),
+                                                       synthetic::two_group_plant(domain), store));
+    harness->now = Tick::from_value(10);
+    CF_CHECK_OK(harness->publish_health(CoolingSourceId::from_value(1)));
+    harness->now = Tick::from_value(11);
+    CF_CHECK_OK(harness->publish_health(CoolingSourceId::from_value(1)));
+    CF_CHECK_EQ(harness->orchestrator->state().last_commit.value(), commit + 2);
+
+    harness->now = Tick::from_value(12);
+    CF_CHECK_ERROR(harness->publish_health(CoolingSourceId::from_value(1)),
+                   ErrorCode::StoreLimitExceeded);
+    // The refused commit left no trace, and the two commits before it are still
+    // in the state: it is the state a restart recovers from the store.
+    CF_CHECK_EQ(harness->orchestrator->state().last_commit.value(), commit + 2);
+    after_refusal = harness->orchestrator->state_digest().to_hex();
+    CF_CHECK_OK(harness->orchestrator->close());
+  }
+
+  CF_ASSIGN_OR_FAIL(reopened, cf_test::DomainHarness::open(dir.root(),
+                                                           synthetic::two_group_plant(domain)));
+  CF_CHECK_EQ(reopened->orchestrator->state().last_commit.value(), commit + 2);
+  CF_CHECK_EQ(reopened->orchestrator->state_digest().to_hex(), after_refusal);
+}
+
+CF_TEST(Persistence, ACheckpointWaitsForAReaderOfTheSnapshot) {
+  cf_test::TempDir dir("persist-checkpoint-reader");
+  const FailoverDomainId domain = FailoverDomainId::from_value(49);
+  CF_ASSIGN_OR_FAIL(built, build_store(dir.root(), domain, 2));
+  const std::uint64_t commit = built;
+
+  CF_ASSIGN_OR_FAIL(harness, cf_test::DomainHarness::open(dir.root(),
+                                                          synthetic::two_group_plant(domain)));
+  // The first checkpoint creates the snapshot the reader then opens.
+  CF_CHECK_OK(harness->orchestrator->checkpoint());
+  harness->now = Tick::from_value(20);
+  CF_CHECK_OK(harness->publish_health(CoolingSourceId::from_value(1)));
+
+  // A reader has the snapshot open for a moment (an inspection, a backup, a
+  // scan) while the next checkpoint replaces it.
+  std::ifstream reader(store_file(dir.root(), domain, "snapshot.dat"), std::ios::binary);
+  CF_CHECK_MSG(static_cast<bool>(reader), "the snapshot could not be opened");
+  std::thread release([&reader] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+  });
+  const cooling_failover::Result<void> checkpointed = harness->orchestrator->checkpoint();
+  release.join();
+  CF_CHECK_MSG(checkpointed.has_value(),
+               checkpointed.has_value() ? std::string() : checkpointed.status().canonical_line());
+
+  harness->now = Tick::from_value(21);
+  CF_CHECK_OK(harness->publish_health(CoolingSourceId::from_value(1)));
+  CF_CHECK_EQ(harness->orchestrator->state().last_commit.value(), commit + 2);
+  CF_CHECK_OK(harness->orchestrator->close());
+
+  CF_ASSIGN_OR_FAIL(reopened, cf_test::DomainHarness::open(dir.root(),
+                                                           synthetic::two_group_plant(domain)));
+  CF_CHECK_EQ(reopened->orchestrator->state().last_commit.value(), commit + 2);
+  CF_CHECK_EQ(reopened->orchestrator->recovery().snapshot_commit.value(), commit + 1);
+}
+
+CF_TEST(Persistence, ACheckpointThatCannotPublishLeavesTheStoreUsable) {
+  cf_test::TempDir dir("persist-checkpoint-held");
+  const FailoverDomainId domain = FailoverDomainId::from_value(50);
+  CF_ASSIGN_OR_FAIL(built, build_store(dir.root(), domain, 2));
+  const std::uint64_t commit = built;
+
+  CF_ASSIGN_OR_FAIL(harness, cf_test::DomainHarness::open(dir.root(),
+                                                          synthetic::two_group_plant(domain)));
+  CF_CHECK_OK(harness->orchestrator->checkpoint());
+  harness->now = Tick::from_value(20);
+  CF_CHECK_OK(harness->publish_health(CoolingSourceId::from_value(1)));
+  {
+    // The reader keeps the snapshot open for the whole checkpoint.
+    std::ifstream reader(store_file(dir.root(), domain, "snapshot.dat"), std::ios::binary);
+    CF_CHECK_MSG(static_cast<bool>(reader), "the snapshot could not be opened");
+#ifdef _WIN32
+    CF_CHECK_ERROR(harness->orchestrator->checkpoint(), ErrorCode::StoreIoError);
+#else
+    CF_CHECK_OK(harness->orchestrator->checkpoint());
+#endif
+    // The checkpoint that failed changed nothing: the store keeps accepting
+    // commits.
+    harness->now = Tick::from_value(21);
+    CF_CHECK_OK(harness->publish_health(CoolingSourceId::from_value(1)));
+    CF_CHECK_EQ(harness->orchestrator->state().last_commit.value(), commit + 2);
+  }
+  // With the reader gone the checkpoint goes through.
+  CF_CHECK_OK(harness->orchestrator->checkpoint());
+  harness->now = Tick::from_value(22);
+  CF_CHECK_OK(harness->publish_health(CoolingSourceId::from_value(1)));
+  CF_CHECK_OK(harness->orchestrator->close());
+
+  CF_ASSIGN_OR_FAIL(reopened, cf_test::DomainHarness::open(dir.root(),
+                                                           synthetic::two_group_plant(domain)));
+  CF_CHECK_EQ(reopened->orchestrator->state().last_commit.value(), commit + 3);
+  CF_CHECK_EQ(reopened->orchestrator->recovery().snapshot_commit.value(), commit + 2);
+}
+
+CF_TEST(Persistence, ACommittedRecordIsNotReportedAsFailedForItsGuard) {
+  cf_test::TempDir dir("persist-guard-reader");
+  const FailoverDomainId domain = FailoverDomainId::from_value(51);
+  CF_ASSIGN_OR_FAIL(built, build_store(dir.root(), domain, 1));
+  const std::uint64_t commit = built;
+
+  {
+    // The rollback guard is published with every commit.
+    StoreOptions store;
+    store.rollback_guard_every = 1;
+    CF_ASSIGN_OR_FAIL(harness, open_with_store_options(dir.root(),
+                                                       synthetic::two_group_plant(domain), store));
+    {
+      // A reader holds the guard while a record is committed: the guard cannot
+      // be replaced, and the record is durable all the same.
+      std::ifstream reader(store_file(dir.root(), domain, "rollback.guard"), std::ios::binary);
+      CF_CHECK_MSG(static_cast<bool>(reader), "the rollback guard could not be opened");
+      harness->now = Tick::from_value(30);
+      CF_CHECK_OK(harness->publish_health(CoolingSourceId::from_value(1)));
+      CF_CHECK_EQ(harness->orchestrator->state().last_commit.value(), commit + 1);
+    }
+    // The next commit publishes the guard that was owed.
+    harness->now = Tick::from_value(31);
+    CF_CHECK_OK(harness->publish_health(CoolingSourceId::from_value(1)));
+    CF_CHECK_OK(harness->orchestrator->close());
+  }
+
+  CF_ASSIGN_OR_FAIL(reopened, cf_test::DomainHarness::open(dir.root(),
+                                                           synthetic::two_group_plant(domain)));
+  CF_CHECK_EQ(reopened->orchestrator->state().last_commit.value(), commit + 2);
 }
 
 CF_TEST(Persistence, CheckpointCrashWindowResolvesToTheSnapshotGeneration) {

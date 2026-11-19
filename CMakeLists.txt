@@ -54,8 +54,11 @@ function(cf_apply_warnings target)
   endif()
   if(COOLING_FAILOVER_ENABLE_ASAN)
     if(MSVC)
-      target_compile_options(${target} PRIVATE /fsanitize=address)
-      target_link_options(${target} PRIVATE /fsanitize=address)
+      # The sanitizer is a compile option; the linker does not know
+      # /fsanitize=address (LNK4044). /Zi and /DEBUG keep the debug information
+      # of the sanitizer objects (C5072 and LNK4302 without them).
+      target_compile_options(${target} PRIVATE /fsanitize=address /Zi)
+      target_link_options(${target} PRIVATE /INCREMENTAL:NO /DEBUG)
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
       target_link_options(${target} PRIVATE -fsanitize=address)

@@ -9,12 +9,6 @@
 
 using namespace cooling_failover;
 
-namespace {
-
-const ControlPlaneEpoch kEpoch = ControlPlaneEpoch::from_value(1);
-
-}  // namespace
-
 CF_TEST(Process, WriterAuthorityIsExclusiveAcrossRealProcesses) {
   cf_test::TempDir dir("process-lock");
   const FailoverDomainId domain = FailoverDomainId::from_value(50);

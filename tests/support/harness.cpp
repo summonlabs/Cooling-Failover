@@ -28,6 +28,7 @@ std::uint64_t process_id() {
 #endif
 }
 
+#ifdef _WIN32
 std::wstring widen(const std::string& text) {
   std::wstring wide;
   wide.reserve(text.size());
@@ -36,6 +37,7 @@ std::wstring widen(const std::string& text) {
   }
   return wide;
 }
+#endif
 
 std::uint64_t temp_counter() {
   static std::uint64_t counter = 0;

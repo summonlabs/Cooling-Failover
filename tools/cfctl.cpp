@@ -7,6 +7,8 @@
 #include "cooling_failover/synthetic.hpp"
 #include "cooling_failover/version.hpp"
 
+#include <system_error>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -50,7 +52,7 @@ int usage() {
       "\n"
       "options:\n"
       "  --root DIR                  store root directory (required)\n"
-      "  --domain N                  numeric failover domain identity (default 1)\n"
+      "  --domain N                  numeric failover domain identity (default 0xdccf0001)\n"
       "  --incumbent N               incumbent source group identity (default 1)\n"
       "  --target N                  explicit target source group identity\n"
       "  --attempt N                 attempt identity for verify\n"
@@ -58,6 +60,17 @@ int usage() {
       "  --heal N                    mark source group N healthy before planning\n"
       "  --json                      emit machine-readable output\n";
   return 2;
+}
+
+/// Takes a number whole: "2x" or "" is not a group.
+bool number(const char* option, const std::string& text, std::uint64_t& out) {
+  const cf::Result<std::uint64_t> parsed = cf::detail::parse_u64(text, option);
+  if (!parsed.has_value()) {
+    std::cerr << "error: " << parsed.status().canonical_line() << "\n";
+    return false;
+  }
+  out = *parsed;
+  return true;
 }
 
 bool parse_options(int argc, char** argv, Options& options) {
@@ -86,32 +99,50 @@ bool parse_options(int argc, char** argv, Options& options) {
       if (!next(value)) {
         return false;
       }
-      options.domain = cf::FailoverDomainId::from_value(std::strtoull(value.c_str(), nullptr, 10));
+      std::uint64_t domain = 0;
+      if (!number("--domain", value, domain)) {
+        return false;
+      }
+      options.domain = cf::FailoverDomainId::from_value(domain);
     } else if (argument == "--incumbent") {
       if (!next(value)) {
         return false;
       }
-      options.incumbent = std::strtoull(value.c_str(), nullptr, 10);
+      if (!number("--incumbent", value, options.incumbent)) {
+        return false;
+      }
     } else if (argument == "--target") {
       if (!next(value)) {
         return false;
       }
-      options.target = std::strtoull(value.c_str(), nullptr, 10);
+      if (!number("--target", value, options.target)) {
+        return false;
+      }
     } else if (argument == "--attempt") {
       if (!next(value)) {
         return false;
       }
-      options.attempt = std::strtoull(value.c_str(), nullptr, 10);
+      if (!number("--attempt", value, options.attempt)) {
+        return false;
+      }
     } else if (argument == "--degrade") {
       if (!next(value)) {
         return false;
       }
-      options.degrade.push_back(std::strtoull(value.c_str(), nullptr, 10));
+      std::uint64_t group = 0;
+      if (!number("--degrade", value, group)) {
+        return false;
+      }
+      options.degrade.push_back(group);
     } else if (argument == "--heal") {
       if (!next(value)) {
         return false;
       }
-      options.heal.push_back(std::strtoull(value.c_str(), nullptr, 10));
+      std::uint64_t group = 0;
+      if (!number("--heal", value, group)) {
+        return false;
+      }
+      options.heal.push_back(group);
     } else {
       std::cerr << "unknown option: " << argument << "\n";
       return false;
@@ -175,6 +206,14 @@ struct Session {
     opened->set_control_runtime(cf::OwnerSystem::AirflowControl, &airflow);
     opened->set_control_runtime(cf::OwnerSystem::LiquidCoolingControl, &liquid);
     orchestrator = std::move(opened);
+    // The plant keeps the health an earlier invocation recorded: healing one
+    // group must not heal the others.
+    for (const SyntheticGroup& group : facility.spec().groups) {
+      const auto recorded = orchestrator->state().health.find(group.source);
+      if (recorded != orchestrator->state().health.end()) {
+        facility.set_health(group.source, recorded->second.state);
+      }
+    }
     // Resume the logical clock from durable state. Evidence recorded by an
     // earlier invocation is in the past, never in the future.
     now = orchestrator->state().last_tick;
@@ -232,6 +271,19 @@ struct Session {
     return cf::Result<void>();
   }
 };
+
+/// The identity of a failover request. An open plan is continued under its own
+/// identity; a new failover gets one nobody used.
+cf::RequestId failover_identity(const cf::DomainState& state) {
+  if (!state.active_plan.is_nil()) {
+    return state.plans.at(state.active_plan).request;
+  }
+  std::uint64_t last = 0;
+  for (const auto& entry : state.plan_requests) {
+    last = std::max(last, entry.first.value());
+  }
+  return cf::RequestId::from_value(last + 1);
+}
 
 void print_status(const cf::DomainStatus& status, bool json) {
   if (json) {
@@ -297,6 +349,22 @@ int main(int argc, char** argv) {
     return usage();
   }
 
+  const bool known_command =
+      options.command == "init" || options.command == "status" || options.command == "candidates" ||
+      options.command == "failover" || options.command == "recover" ||
+      options.command == "checkpoint" || options.command == "digest";
+  if (!known_command) {
+    return usage();
+  }
+  std::error_code absent;
+  if (options.command != "init" &&
+      !std::filesystem::exists(cf::domain_store_directory(options.root, options.domain) / "store.meta",
+                               absent)) {
+    // Only init creates a store. A mistyped root is not an empty domain.
+    return fail(cf::Status::error(cf::ErrorCode::StoreNotFound,
+                                  "no store of this domain exists below the root", "domain",
+                                  options.domain.value()));
+  }
   Session session(options.domain);
   if (auto status = session.open(options.root); !status.has_value()) {
     return fail(status.status());
@@ -309,10 +377,6 @@ int main(int argc, char** argv) {
         return fail(status.status());
       }
     }
-  } else if (options.command != "status" && options.command != "candidates" &&
-             options.command != "failover" && options.command != "recover" &&
-             options.command != "checkpoint" && options.command != "digest") {
-    return usage();
   }
 
   if (options.command == "init") {
@@ -444,7 +508,7 @@ int main(int argc, char** argv) {
       return fail(applied.status());
     }
     cf::PlanRequest request;
-    request.request = cf::RequestId::from_value(1);
+    request.request = failover_identity(session.orchestrator->state());
     request.now = session.now;
     request.kind = cf::PlanKind::Failover;
     request.incumbent = cf::SourceGroupId::from_value(options.incumbent);

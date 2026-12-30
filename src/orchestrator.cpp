@@ -123,6 +123,103 @@ namespace {
   return encoder.finish_digest();
 }
 
+/// The text a record can hold. A longer answer of a control runtime is cut: the
+/// command was issued, so its record must not fail.
+[[nodiscard]] std::string record_text(std::string text) {
+  if (text.size() > kMaxTextFieldBytes) {
+    text.resize(kMaxTextFieldBytes);
+  }
+  return text;
+}
+
+/// Topology, capacity and health are physical evidence. This orchestrator and an
+/// acknowledgement are never a source of it.
+[[nodiscard]] Result<void> require_physical_owner(const EvidenceStamp& stamp) {
+  if (!is_evidence_bearing_origin(stamp.owner)) {
+    return Status::error(ErrorCode::EvidenceOwnerMismatch,
+                         "the stamped owner is never a source of physical evidence", "owner",
+                         to_string(stamp.owner));
+  }
+  return Result<void>();
+}
+
+/// Evidence of one generation arrives in order: an older observation never
+/// replaces a newer one.
+[[nodiscard]] Result<void> require_newer(const EvidenceStamp& recorded, const EvidenceStamp& offered) {
+  if (offered.observed_at < recorded.observed_at) {
+    return Status::error(ErrorCode::EvidenceReordered,
+                         "evidence is older than the evidence already recorded for its generation",
+                         "offered", offered.observed_at.value(), "recorded",
+                         recorded.observed_at.value());
+  }
+  return Result<void>();
+}
+
+[[nodiscard]] Status reused_identity(const EvidenceStamp& stamp) {
+  return Status::error(ErrorCode::DuplicateIdentity,
+                       "an evidence identity was reused for different evidence", "evidence",
+                       stamp.evidence.value());
+}
+
+/// Rebuilds the state the store holds.
+[[nodiscard]] Result<void> replay_store(const DurableStore& store, std::uint32_t max_observations,
+                                        DomainState& state) {
+  if (store.has_snapshot()) {
+    CF_TRY_ASSIGN(events, decode_event_stream(store.snapshot_payload()));
+    for (const auto& entry : events) {
+      CF_TRY(apply_event(state, entry.first, entry.second, true));
+    }
+    enforce_retention(state, max_observations);
+  }
+  for (const auto& entry : store.records()) {
+    CF_TRY(apply_event(state, entry.first, entry.second, true));
+    enforce_retention(state, max_observations);
+  }
+  state.last_commit = store.last_commit();
+  state.revision = StateRevision::from_value(state.last_commit.value());
+  state.recovered = true;
+  return Result<void>();
+}
+
+/// The groups of \p targets have been healthy for as long as the policy asks, on
+/// evidence of the current generations, and the window allows a transition.
+[[nodiscard]] Result<void> require_hysteresis(const DomainState& state,
+                                              const std::vector<SourceGroupId>& targets, Tick now) {
+  for (SourceGroupId group : targets) {
+    const auto streak = state.streaks.find(group);
+    const bool current = streak != state.streaks.end() &&
+                         streak->second.topology == state.topology.generation &&
+                         streak->second.capacity == state.capacity.generation;
+    const std::uint32_t healthy = current ? streak->second.consecutive_healthy : 0;
+    if (healthy < state.policy.recovery_consecutive_healthy || healthy == 0) {
+      return Status::error(ErrorCode::HysteresisNotSatisfied,
+                           "the target group has not been healthy for long enough", "group",
+                           group.value(), "healthy", healthy, "required",
+                           state.policy.recovery_consecutive_healthy);
+    }
+    const std::uint64_t dwell = now.elapsed_since(streak->second.streak_started_at);
+    if (dwell < state.policy.recovery_dwell_ticks) {
+      return Status::error(ErrorCode::HysteresisNotSatisfied,
+                           "the health streak of the target group has not dwelled long enough",
+                           "group", group.value(), "dwell", dwell, "required",
+                           state.policy.recovery_dwell_ticks);
+    }
+  }
+  std::uint32_t transitions = 0;
+  for (const TransitionRecord& record : state.transitions) {
+    if (now.elapsed_since(record.at) <= state.policy.oscillation_window_ticks) {
+      ++transitions;
+    }
+  }
+  if (state.policy.max_transitions_per_window != 0 &&
+      transitions >= state.policy.max_transitions_per_window) {
+    return Status::error(ErrorCode::OscillationGuard,
+                         "the oscillation guard refuses another transition in this window",
+                         "transitions", transitions);
+  }
+  return Result<void>();
+}
+
 [[nodiscard]] bool command_outcome_counts_as_acknowledged(CommandOutcome outcome) noexcept {
   return outcome == CommandOutcome::Acknowledged || outcome == CommandOutcome::Replayed;
 }
@@ -183,18 +280,7 @@ Result<void> CoolingFailoverOrchestrator::resume(std::unique_ptr<DurableStore> s
   state_ = DomainState{};
   state_.domain = domain_;
 
-  if (store_->has_snapshot()) {
-    CF_TRY_ASSIGN(events, decode_event_stream(store_->snapshot_payload()));
-    for (const auto& entry : events) {
-      CF_TRY(apply_event(state_, entry.first, entry.second, true));
-    }
-  }
-  for (const auto& entry : store_->records()) {
-    CF_TRY(apply_event(state_, entry.first, entry.second, true));
-  }
-  state_.last_commit = store_->last_commit();
-  state_.revision = StateRevision::from_value(state_.last_commit.value());
-  state_.recovered = true;
+  CF_TRY(replay_store(*store_, options_.max_retained_observations, state_));
   interrupt_recovered_attempts();
   CF_TRY(state_.validate());
   return Result<void>();
@@ -203,18 +289,7 @@ Result<void> CoolingFailoverOrchestrator::resume(std::unique_ptr<DurableStore> s
 Result<void> CoolingFailoverOrchestrator::rebuild_from_store() {
   DomainState rebuilt;
   rebuilt.domain = domain_;
-  if (store_->has_snapshot()) {
-    CF_TRY_ASSIGN(events, decode_event_stream(store_->snapshot_payload()));
-    for (const auto& entry : events) {
-      CF_TRY(apply_event(rebuilt, entry.first, entry.second, true));
-    }
-  }
-  for (const auto& entry : store_->records()) {
-    CF_TRY(apply_event(rebuilt, entry.first, entry.second, true));
-  }
-  rebuilt.last_commit = store_->last_commit();
-  rebuilt.revision = StateRevision::from_value(rebuilt.last_commit.value());
-  rebuilt.recovered = true;
+  CF_TRY(replay_store(*store_, options_.max_retained_observations, rebuilt));
   state_ = std::move(rebuilt);
   interrupt_recovered_attempts();
   return Result<void>();
@@ -278,6 +353,12 @@ Result<void> CoolingFailoverOrchestrator::require_open() const {
 Result<void> CoolingFailoverOrchestrator::commit(RecordType type,
                                                  std::span<const std::uint8_t> payload) {
   CF_TRY(require_open());
+  if (payload.size() > options_.store.max_record_bytes) {
+    // Refused before the state is touched: rebuilding it would turn current
+    // observations into recovered ones.
+    return Status::error(ErrorCode::BoundsExceeded, "record payload exceeds the configured bound",
+                         "bytes", static_cast<std::uint64_t>(payload.size()));
+  }
   CF_TRY(apply_event(state_, type, payload, false));
   Result<CommitSequence> appended = store_->append(type, payload);
   if (!appended.has_value()) {
@@ -295,6 +376,7 @@ Result<void> CoolingFailoverOrchestrator::commit(RecordType type,
   // The state revision is the durable commit sequence: a snapshot compaction
   // changes how many events are replayed, never the revision of the state.
   state_.revision = StateRevision::from_value(appended->value());
+  enforce_retention(state_, options_.max_retained_observations);
   return Result<void>();
 }
 
@@ -551,6 +633,7 @@ Result<StateRevision> CoolingFailoverOrchestrator::import_topology(TopologyProje
   if (!projection.generation.is_set()) {
     return Status::error(ErrorCode::InvalidArgument, "topology generation must be set");
   }
+  CF_TRY(require_physical_owner(projection.stamp));
   if (projection.groups.size() > kMaxGroupsPerDomain) {
     return Status::error(ErrorCode::BoundsExceeded, "topology has too many source groups", "count",
                          static_cast<std::uint64_t>(projection.groups.size()));
@@ -587,9 +670,14 @@ Result<StateRevision> CoolingFailoverOrchestrator::import_topology(TopologyProje
                            "requested", projection.generation.value(), "current",
                            state_.topology.generation.value());
     }
-    if (projection.generation == state_.topology.generation &&
-        state_.topology.stamp.evidence == projection.stamp.evidence) {
-      return state_.revision;  // exact replay; idempotent
+    if (projection.generation == state_.topology.generation) {
+      if (state_.topology.stamp.evidence == projection.stamp.evidence) {
+        if (encode_topology(state_.topology) != encode_topology(projection)) {
+          return reused_identity(projection.stamp);
+        }
+        return state_.revision;  // exact replay; idempotent
+      }
+      CF_TRY(require_newer(state_.topology.stamp, projection.stamp));
     }
   }
   CF_TRY(commit(RecordType::TopologyImported, encode_topology(projection)));
@@ -609,6 +697,7 @@ Result<StateRevision> CoolingFailoverOrchestrator::record_capacity(
   if (!evidence.generation.is_set()) {
     return Status::error(ErrorCode::InvalidArgument, "capacity generation must be set");
   }
+  CF_TRY(require_physical_owner(evidence.stamp));
   if (evidence.blocks.size() > kMaxBlocksPerDomain) {
     return Status::error(ErrorCode::BoundsExceeded, "capacity evidence has too many blocks");
   }
@@ -639,6 +728,15 @@ Result<StateRevision> CoolingFailoverOrchestrator::record_capacity(
                          "requested", evidence.generation.value(), "current",
                          state_.capacity.generation.value());
   }
+  if (state_.has_capacity && evidence.generation == state_.capacity.generation) {
+    CF_TRY(require_newer(state_.capacity.stamp, evidence.stamp));
+    // The digest a plan is bound to names evidence by identity and time.
+    if (evidence.stamp.evidence == state_.capacity.stamp.evidence &&
+        evidence.stamp.observed_at == state_.capacity.stamp.observed_at &&
+        encode_capacity(evidence) != encode_capacity(state_.capacity)) {
+      return reused_identity(evidence.stamp);
+    }
+  }
   CF_TRY(commit(RecordType::CapacityRecorded, encode_capacity(evidence)));
   CF_TRY(enforce_bindings(evidence.stamp.observed_at));
   return state_.revision;
@@ -652,6 +750,7 @@ Result<StateRevision> CoolingFailoverOrchestrator::record_health(SourceHealthEvi
   if (evidence.source.is_nil()) {
     return Status::error(ErrorCode::InvalidArgument, "health evidence source identity is nil");
   }
+  CF_TRY(require_physical_owner(evidence.stamp));
   if (!state_.has_topology) {
     return Status::error(ErrorCode::TopologyNotImported,
                          "health evidence cannot be imported before the topology projection");
@@ -675,6 +774,9 @@ Result<StateRevision> CoolingFailoverOrchestrator::record_health(SourceHealthEvi
                          "health evidence is older than the evidence already recorded", "source",
                          evidence.source.value());
   }
+  if (existing != state_.health.end() && existing->second == evidence) {
+    return state_.revision;  // exact replay: one observation counts once
+  }
   CF_TRY(commit(RecordType::HealthRecorded, encode_health(evidence)));
   CF_TRY(enforce_bindings(evidence.stamp.observed_at));
   return state_.revision;
@@ -696,6 +798,12 @@ Result<StateRevision> CoolingFailoverOrchestrator::record_authority(
     return Status::error(ErrorCode::SupersededEpoch,
                          "authority evidence is for a superseded epoch", "authority_epoch",
                          evidence.epoch.value(), "current", state_.epoch.value());
+  }
+  if (state_.has_authority && evidence.epoch < state_.authority.epoch) {
+    return Status::error(ErrorCode::SupersededEpoch,
+                         "authority evidence is for an epoch a later grant superseded",
+                         "authority_epoch", evidence.epoch.value(), "recorded",
+                         state_.authority.epoch.value());
   }
   if (state_.has_authority && evidence.epoch == state_.authority.epoch &&
       evidence.stamp.observed_at < state_.authority.stamp.observed_at) {
@@ -745,9 +853,14 @@ Result<StateRevision> CoolingFailoverOrchestrator::install_policy(RedundancyPoli
                            "requested", policy.generation.value(), "current",
                            state_.policy.generation.value());
     }
-    if (policy.generation == state_.policy.generation &&
-        state_.policy.stamp.evidence == policy.stamp.evidence) {
-      return state_.revision;  // exact replay; idempotent
+    if (policy.generation == state_.policy.generation) {
+      if (state_.policy.stamp.evidence == policy.stamp.evidence) {
+        if (!(state_.policy == policy)) {
+          return reused_identity(policy.stamp);
+        }
+        return state_.revision;  // exact replay; idempotent
+      }
+      CF_TRY(require_newer(state_.policy.stamp, policy.stamp));
     }
   }
   CF_TRY(commit(RecordType::PolicyInstalled, encode_policy(policy)));
@@ -788,6 +901,14 @@ Result<StateRevision> CoolingFailoverOrchestrator::install_obligations(Obligatio
     return Status::error(ErrorCode::StaleGeneration,
                          "obligation generation is older than current", "requested",
                          obligations.generation, "current", state_.obligations.generation);
+  }
+  if (state_.has_obligations && obligations.generation == state_.obligations.generation) {
+    CF_TRY(require_newer(state_.obligations.stamp, obligations.stamp));
+    if (obligations.stamp.evidence == state_.obligations.stamp.evidence &&
+        obligations.stamp.observed_at == state_.obligations.stamp.observed_at &&
+        encode_obligations(obligations) != encode_obligations(state_.obligations)) {
+      return reused_identity(obligations.stamp);
+    }
   }
   CF_TRY(commit(RecordType::ObligationsInstalled, encode_obligations(obligations)));
   CF_TRY(enforce_bindings(obligations.stamp.observed_at));
@@ -932,6 +1053,16 @@ Result<FailoverPlan> CoolingFailoverOrchestrator::create_plan(const PlanRequest&
         ErrorCode::InvalidArgument,
         "a failover plan cannot target the incumbent arrangement as its own alternate");
   }
+  if (request.kind == PlanKind::ReturnToPrimary) {
+    for (SourceGroupId group : key.groups) {
+      const SourceGroupDescriptor* descriptor = state_.topology.find_group(group);
+      if (descriptor != nullptr && !descriptor->designated_primary) {
+        return Status::error(ErrorCode::InvalidArgument,
+                             "a return to primary cannot target a group that is not the primary",
+                             "group", group.value());
+      }
+    }
+  }
 
   const FailoverCandidate* candidate = set.find(key);
   if (candidate == nullptr) {
@@ -947,7 +1078,11 @@ Result<FailoverPlan> CoolingFailoverOrchestrator::create_plan(const PlanRequest&
     }
     return status;
   }
-
+  if (request.kind != PlanKind::Failover) {
+    // Recovery and rebalance move a service that holds: they wait for healthy
+    // evidence. A failover does not.
+    CF_TRY(require_hysteresis(state_, key.groups, request.now));
+  }
   CF_TRY_ASSIGN(evidence_digest,
                 compute_evidence_digest(state_, key.groups, request.incumbent));
 
@@ -1105,8 +1240,7 @@ VerificationSummary CoolingFailoverOrchestrator::recompute_verification(
   for (const CommandSpec& command : plan.commands) {
     const auto record = state_.commands.find(command.id);
     if (record == state_.commands.end()) {
-      ++refused;
-      continue;
+      continue;  // not issued yet, which is not a refusal
     }
     ++issued;
     if (command_outcome_counts_as_acknowledged(record->second.outcome)) {
@@ -1216,7 +1350,7 @@ Result<TransitionAttempt> CoolingFailoverOrchestrator::execute_plan(PlanId plan_
       // Already issued durably: never re-issued. Poll the owning runtime again so
       // that a restarted orchestrator can still complete verification.
       if (options_.pull_effects_after_issue &&
-          recorded->second.outcome == CommandOutcome::Acknowledged) {
+          command_outcome_counts_as_acknowledged(recorded->second.outcome)) {
         ControlRuntimePort* pending = runtimes_.find(command.runtime);
         if (pending != nullptr) {
           ControlRequest poll_request;
@@ -1321,10 +1455,14 @@ Result<TransitionAttempt> CoolingFailoverOrchestrator::execute_plan(PlanId plan_
         record.outcome = response.status().code() == ErrorCode::AdapterUnavailable
                              ? CommandOutcome::RuntimeUnavailable
                              : CommandOutcome::Rejected;
-        record.detail = response.status().canonical_line();
+        record.detail = record_text(response.status().canonical_line());
+      } else if (response->outcome < CommandOutcome::NotIssued ||
+                 response->outcome > CommandOutcome::Rejected) {
+        record.outcome = CommandOutcome::Rejected;
+        record.detail = "the control runtime answered with an unknown outcome";
       } else {
         record.outcome = response->outcome;
-        record.detail = response->detail;
+        record.detail = record_text(response->detail);
       }
     }
     // The issue is recorded durably before any of its observations are accepted,
@@ -1332,7 +1470,7 @@ Result<TransitionAttempt> CoolingFailoverOrchestrator::execute_plan(PlanId plan_
     CF_TRY(commit(RecordType::CommandRecorded, encode_command(record)));
     ++issued_this_call;
 
-    if (port != nullptr && record.outcome == CommandOutcome::Acknowledged &&
+    if (port != nullptr && command_outcome_counts_as_acknowledged(record.outcome) &&
         options_.pull_effects_after_issue) {
       Result<std::vector<EffectObservationRecord>> pulled = port->poll_effects(request);
       if (pulled.has_value()) {
@@ -1470,6 +1608,9 @@ Result<TransitionAttempt> CoolingFailoverOrchestrator::submit_observation(
                            (previous.effect == observation.effect) &&
                            (previous.origin == observation.origin) &&
                            (previous.sequence == observation.sequence) &&
+                           (previous.topology == observation.topology) &&
+                           (previous.capacity == observation.capacity) &&
+                           (previous.epoch == observation.epoch) &&
                            (previous.observed_at == observation.observed_at);
     if (!identical) {
       return Status::error(ErrorCode::DuplicateIdentity,
@@ -1483,9 +1624,16 @@ Result<TransitionAttempt> CoolingFailoverOrchestrator::submit_observation(
                            "observation references a command that was never issued", "command",
                            observation.command.value());
     }
+    if (previous.recovered_unvalidated) {
+      // The owning system sent it again: it is current evidence from now on.
+      EffectObservationRecord current = observation;
+      current.recovered_unvalidated = false;
+      const AttemptId attempt = command->second.attempt;
+      CF_TRY(commit(RecordType::ObservationRecorded, encode_observation(current)));
+      return get_attempt(attempt);
+    }
     return get_attempt(command->second.attempt);
   }
-
   const auto command = state_.commands.find(observation.command);
   if (command == state_.commands.end()) {
     return Status::error(ErrorCode::ObservationUnknownCommand,
@@ -1510,8 +1658,9 @@ Result<TransitionAttempt> CoolingFailoverOrchestrator::submit_observation(
 
   EffectObservationRecord stored = observation;
   stored.recovered_unvalidated = false;
+  const AttemptId attempt = command->second.attempt;
   CF_TRY(commit(RecordType::ObservationRecorded, encode_observation(stored)));
-  return get_attempt(command->second.attempt);
+  return get_attempt(attempt);
 }
 
 // ---------------------------------------------------------------------------
@@ -1535,11 +1684,16 @@ Result<RecoveryDecision> CoolingFailoverOrchestrator::evaluate_recovery(Tick now
   // The arrangement currently in service: the target of the most recent
   // completed plan, otherwise the designated primary.
   SourceGroupId incumbent = SourceGroupId::nil();
+  const FailoverPlan* latest = nullptr;
   for (const auto& entry : state_.plans) {
     if (entry.second.state == PlanState::Completed &&
-        (incumbent.is_nil() || entry.second.target < incumbent)) {
-      incumbent = entry.second.target;
+        (latest == nullptr ||
+         latest->revision_at_creation.is_before(entry.second.revision_at_creation))) {
+      latest = &entry.second;
     }
+  }
+  if (latest != nullptr) {
+    incumbent = latest->target;
   }
   if (incumbent.is_nil()) {
     for (const SourceGroupDescriptor& group : state_.topology.groups) {
@@ -1571,7 +1725,9 @@ Result<RecoveryDecision> CoolingFailoverOrchestrator::evaluate_recovery(Tick now
   decision.target = primary;
 
   const auto streak = state_.streaks.find(primary);
-  if (streak == state_.streaks.end()) {
+  if (streak == state_.streaks.end() ||
+      !(streak->second.topology == state_.topology.generation) ||
+      !(streak->second.capacity == state_.capacity.generation)) {
     decision.primary_cause = EligibilityCause::HealthMissing;
     decision.detail = "no current health evidence has been recorded for the primary group";
     return decision;

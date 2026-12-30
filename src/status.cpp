@@ -130,6 +130,7 @@ ErrorClass classify(ErrorCode code) noexcept {
     case ErrorCode::EvidenceRecoveredStale:
     case ErrorCode::EvidenceReordered:
     case ErrorCode::CandidateStale:
+    case ErrorCode::StoreRecoveredStale:
       return ErrorClass::Stale;
 
     case ErrorCode::AuthorityDenied:

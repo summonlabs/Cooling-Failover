@@ -478,6 +478,13 @@ Result<FailoverCandidate> evaluate_arrangement(const DomainState& state, const C
   }
   if (!state.has_obligations) {
     add(EligibilityCause::ObligationsMissing);
+  } else {
+    if (age.from_future(state.obligations.stamp.observed_at)) {
+      add(EligibilityCause::EvidenceFromFuture);
+    }
+    if (age.stale(state.obligations.stamp.observed_at)) {
+      add(EligibilityCause::EvidenceTooOld);
+    }
   }
 
   // 4. Authority and epoch.
@@ -549,10 +556,18 @@ Result<FailoverCandidate> evaluate_arrangement(const DomainState& state, const C
       for (CoolingSourceId member : state.topology.members_of(group)) {
         const auto it = state.health.find(member);
         if (it == state.health.end()) {
+          // A healthy neighbour says nothing about this member.
+          add(EligibilityCause::HealthMissing);
+          health_unknown = true;
           continue;
         }
         if (age.from_future(it->second.stamp.observed_at)) {
           add(EligibilityCause::EvidenceFromFuture);
+          continue;
+        }
+        if (age.stale(it->second.stamp.observed_at)) {
+          ++known_members;
+          add(EligibilityCause::EvidenceTooOld);
           continue;
         }
         switch (it->second.state) {
@@ -614,6 +629,11 @@ Result<FailoverCandidate> evaluate_arrangement(const DomainState& state, const C
         reserve_unknown = true;
         continue;
       }
+      if (age.from_future(health_it->second.stamp.observed_at)) {
+        add(EligibilityCause::EvidenceFromFuture);
+        reserve_unknown = true;
+        continue;
+      }
       switch (health_it->second.state) {
         case HealthState::Healthy:
           break;
@@ -639,6 +659,16 @@ Result<FailoverCandidate> evaluate_arrangement(const DomainState& state, const C
       const BlockAvailability* availability = state.capacity.find(block);
       if (availability == nullptr) {
         add(EligibilityCause::BlockUnknown);
+        reserve_unknown = true;
+        continue;
+      }
+      if (age.from_future(availability->observed_at)) {
+        add(EligibilityCause::EvidenceFromFuture);
+        reserve_unknown = true;
+        continue;
+      }
+      if (age.stale(availability->observed_at)) {
+        add(EligibilityCause::CapacityEvidenceStale);
         reserve_unknown = true;
         continue;
       }
@@ -733,12 +763,21 @@ Result<FailoverCandidate> evaluate_arrangement(const DomainState& state, const C
       return ledger_ok.status();
     }
     candidate.allocations = ledger.allocations();
+    for (const ReserveAllocation& allocation : candidate.allocations) {
+      for (const UsableBlock& block : usable) {
+        if (block.block == allocation.block && block.owned_by_arrangement) {
+          ++candidate.owned_allocations;
+        }
+      }
+    }
   }
 
   Result<Watts> surplus = Watts::subtract(usable_total, total_required);
   if (!surplus.has_value()) {
     return surplus.status();
   }
+  CF_TRY_ASSIGN(evidence, compute_evidence_digest(state, key.groups, SourceGroupId::nil()));
+  candidate.evidence_digest = evidence;
   candidate.surplus = *surplus;
   candidate.usable_capacity = usable_total;
   candidate.causes = causes;
@@ -812,16 +851,8 @@ Result<void> rank_candidates(std::vector<FailoverCandidate>& candidates,
           }
           break;
         case RankCriterion::OwnerGroupFirst: {
-          const std::uint32_t left_owned =
-              static_cast<std::uint32_t>(std::count_if(left.allocations.begin(),
-                                                       left.allocations.end(),
-                                                       [](const ReserveAllocation&) { return true; }));
-          const std::uint32_t right_owned =
-              static_cast<std::uint32_t>(std::count_if(right.allocations.begin(),
-                                                       right.allocations.end(),
-                                                       [](const ReserveAllocation&) { return true; }));
-          if (left_owned != right_owned) {
-            return left_owned > right_owned;
+          if (left.owned_allocations != right.owned_allocations) {
+            return left.owned_allocations > right.owned_allocations;
           }
           break;
         }

@@ -4,15 +4,9 @@
 #pragma once
 
 #if defined(_WIN32) || defined(__CYGWIN__)
-#  if defined(COOLING_FAILOVER_SHARED)
-#    if defined(COOLING_FAILOVER_BUILDING_LIBRARY)
-#      define CF_API __declspec(dllexport)
-#    else
-#      define CF_API __declspec(dllimport)
-#    endif
-#  else
-#    define CF_API
-#  endif
+// The shared library exports every symbol (WINDOWS_EXPORT_ALL_SYMBOLS). A
+// dllexport on a class would ask the same of each of its standard members.
+#  define CF_API
 #  define CF_HIDDEN
 #else
 #  if defined(COOLING_FAILOVER_SHARED) && defined(COOLING_FAILOVER_BUILDING_LIBRARY)

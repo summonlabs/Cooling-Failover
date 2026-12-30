@@ -55,7 +55,9 @@ void recompute_evidence_digest(DomainState& state) {
 }  // namespace
 
 void DomainState::touch_evidence(Tick now) {
-  last_tick = now;
+  if (now > last_tick) {
+    last_tick = now;
+  }
   if (evidence_generation.value() < UINT64_MAX) {
     evidence_generation = EvidenceSetGeneration::from_value(evidence_generation.value() + 1);
   }

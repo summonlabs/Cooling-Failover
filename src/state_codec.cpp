@@ -19,7 +19,39 @@ void emit(std::vector<std::uint8_t>& out, RecordType type, const std::vector<std
 
 }  // namespace
 
-std::vector<std::uint8_t> encode_snapshot_events(const DomainState& state) {
+namespace {
+
+/// Requests one record of retained requests holds: 48 bytes each, below the
+/// record bound.
+constexpr std::size_t kRequestsPerRecord = 16384;
+
+/// What the other events do not rebuild: how often the evidence changed, the
+/// logical time, and the requests whose plan is no longer retained.
+void emit_counters(std::vector<std::uint8_t>& out, const DomainState& state) {
+  Encoder evidence;
+  evidence.generation(state.evidence_generation);
+  evidence.tick(state.last_tick);
+  emit(out, RecordType::EvidenceSetRestored, evidence.data());
+  std::vector<std::pair<RequestId, std::pair<Digest, PlanId>>> requests;
+  for (const auto& entry : state.plan_requests) {
+    if (state.plans.count(entry.second.second) == 0) {
+      requests.push_back(entry);
+    }
+  }
+  for (std::size_t first = 0; first < requests.size(); first += kRequestsPerRecord) {
+    const std::size_t last = std::min(requests.size(), first + kRequestsPerRecord);
+    Encoder record;
+    record.count(last - first);
+    for (std::size_t index = first; index < last; ++index) {
+      record.id(requests[index].first);
+      record.digest(requests[index].second.first);
+      record.id(requests[index].second.second);
+    }
+    emit(out, RecordType::PlanRequestsRetained, record.data());
+  }
+}
+
+[[nodiscard]] std::vector<std::uint8_t> encode_state_events(const DomainState& state) {
   std::vector<std::uint8_t> out;
   if (state.registered) {
     emit(out, RecordType::DomainRegistered, encode_domain_registered(state.registered_at));
@@ -73,6 +105,14 @@ std::vector<std::uint8_t> encode_snapshot_events(const DomainState& state) {
   return out;
 }
 
+}  // namespace
+
+std::vector<std::uint8_t> encode_snapshot_events(const DomainState& state) {
+  std::vector<std::uint8_t> out = encode_state_events(state);
+  emit_counters(out, state);
+  return out;
+}
+
 Result<std::vector<std::pair<RecordType, std::vector<std::uint8_t>>>> decode_event_stream(
     std::span<const std::uint8_t> bytes) {
   std::vector<std::pair<RecordType, std::vector<std::uint8_t>>> events;
@@ -89,6 +129,11 @@ Result<std::vector<std::pair<RecordType, std::vector<std::uint8_t>>>> decode_eve
         static_cast<std::uint16_t>(bytes[offset + 4]) |
         static_cast<std::uint16_t>(static_cast<std::uint16_t>(bytes[offset + 5]) << 8));
     offset += 6;
+    if (!is_known_record_type(raw_type)) {
+      return Status::error(ErrorCode::StoreVersionUnsupported,
+                           "event stream holds a record type this version does not know", "type",
+                           static_cast<std::uint64_t>(raw_type));
+    }
     if (length > kMaxBlobBytes) {
       return Status::error(ErrorCode::BoundsExceeded,
                            "event stream entry declares an impossible length");
@@ -129,8 +174,14 @@ std::vector<std::uint8_t> encode_state_canonical(const DomainState& state) {
   encoder.boolean(state.has_policy);
   encoder.boolean(state.has_obligations);
   encoder.boolean(state.has_authority);
-  const std::vector<std::uint8_t> stream = encode_snapshot_events(state);
-  encoder.blob(stream);
+  // One blob holds at most kMaxBlobBytes; a larger state takes several.
+  const std::vector<std::uint8_t> stream = encode_state_events(state);
+  std::span<const std::uint8_t> rest(stream);
+  do {
+    const std::size_t part = std::min(rest.size(), kMaxBlobBytes);
+    encoder.blob(rest.first(part));
+    rest = rest.subspan(part);
+  } while (!rest.empty());
   // Health streaks are derived, non-durable observations that must be re-earned
   // after a restart, so they are deliberately not part of the canonical state.
   encoder.count(state.idempotency.size());

@@ -15,6 +15,7 @@
 #  include <process.h>
 #else
 #  include <ctime>
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
@@ -26,6 +27,7 @@ constexpr std::array<std::uint8_t, 8> kMetaMagic = {'C', 'F', 'F', 'A', 'I', 'L'
 constexpr std::array<std::uint8_t, 8> kWalMagic = {'C', 'F', 'F', 'A', 'I', 'L', 'W', 'L'};
 constexpr std::array<std::uint8_t, 8> kSnapshotMagic = {'C', 'F', 'F', 'A', 'I', 'L', 'S', 'N'};
 constexpr std::array<std::uint8_t, 8> kGuardMagic = {'C', 'F', 'F', 'A', 'I', 'L', 'G', 'D'};
+constexpr std::array<std::uint8_t, 4> kRecordMagicBytes = {'C', 'F', 'R', 'K'};
 
 void put_u32(std::vector<std::uint8_t>& out, std::size_t offset, std::uint32_t value) {
   out[offset] = static_cast<std::uint8_t>(value & 0xFFU);
@@ -53,6 +55,45 @@ void put_u64(std::vector<std::uint8_t>& out, std::size_t offset, std::uint64_t v
 
 }  // namespace
 
+std::string path_text(const std::filesystem::path& path) {
+#ifdef _WIN32
+  const std::wstring& wide = path.native();
+  std::string text;
+  text.reserve(wide.size());
+  for (std::size_t index = 0; index < wide.size(); ++index) {
+    std::uint32_t point = static_cast<std::uint16_t>(wide[index]);
+    if (point >= 0xD800U && point <= 0xDBFFU && index + 1 < wide.size()) {
+      const std::uint32_t low = static_cast<std::uint16_t>(wide[index + 1]);
+      if (low >= 0xDC00U && low <= 0xDFFFU) {
+        point = 0x10000U + ((point - 0xD800U) << 10) + (low - 0xDC00U);
+        ++index;
+      }
+    }
+    if (point >= 0xD800U && point <= 0xDFFFU) {
+      point = 0xFFFDU;  // half a surrogate pair names no character
+    }
+    if (point < 0x80U) {
+      text.push_back(static_cast<char>(point));
+    } else if (point < 0x800U) {
+      text.push_back(static_cast<char>(0xC0U | (point >> 6)));
+      text.push_back(static_cast<char>(0x80U | (point & 0x3FU)));
+    } else if (point < 0x10000U) {
+      text.push_back(static_cast<char>(0xE0U | (point >> 12)));
+      text.push_back(static_cast<char>(0x80U | ((point >> 6) & 0x3FU)));
+      text.push_back(static_cast<char>(0x80U | (point & 0x3FU)));
+    } else {
+      text.push_back(static_cast<char>(0xF0U | (point >> 18)));
+      text.push_back(static_cast<char>(0x80U | ((point >> 12) & 0x3FU)));
+      text.push_back(static_cast<char>(0x80U | ((point >> 6) & 0x3FU)));
+      text.push_back(static_cast<char>(0x80U | (point & 0x3FU)));
+    }
+  }
+  return text;
+#else
+  return path.string();
+#endif
+}
+
 Result<std::FILE*> open_file(const std::filesystem::path& path, const wchar_t* mode) {
   // A missing file and a file that exists but cannot be opened are different
   // failures: the first is StoreNotFound, the second is StoreIoError.
@@ -61,10 +102,10 @@ Result<std::FILE*> open_file(const std::filesystem::path& path, const wchar_t* m
     const bool present = std::filesystem::exists(path, code) && !code;
     if (!present) {
       return Status::error(ErrorCode::StoreNotFound, "store file does not exist", "path",
-                           path.string());
+                           path_text(path));
     }
     return Status::error(ErrorCode::StoreIoError, "store file could not be opened", "path",
-                         path.string(), "error", error);
+                         path_text(path), "error", error);
   };
 #ifdef _WIN32
   std::FILE* file = nullptr;
@@ -78,7 +119,7 @@ Result<std::FILE*> open_file(const std::filesystem::path& path, const wchar_t* m
   for (const wchar_t* cursor = mode; *cursor != L'\0'; ++cursor) {
     narrow_mode.push_back(static_cast<char>(*cursor));
   }
-  const std::string narrow = path.string();
+  const std::string narrow = path_text(path);
   std::FILE* file = std::fopen(narrow.c_str(), narrow_mode.c_str());
   if (file == nullptr) {
     return failure(static_cast<std::int64_t>(errno));
@@ -124,7 +165,7 @@ Result<std::vector<std::uint8_t>> read_file_bytes(const std::filesystem::path& p
       if (bytes.size() + read > kMaxStoreFileBytes) {
         std::fclose(file);
         return Status::error(ErrorCode::StoreLimitExceeded, "store file exceeds its size bound",
-                             "path", path.string());
+                             "path", path_text(path));
       }
       bytes.insert(bytes.end(), buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(read));
     }
@@ -135,7 +176,7 @@ Result<std::vector<std::uint8_t>> read_file_bytes(const std::filesystem::path& p
   const bool failed = std::ferror(file) != 0;
   std::fclose(file);
   if (failed) {
-    return Status::error(ErrorCode::StoreIoError, "read failed", "path", path.string());
+    return Status::error(ErrorCode::StoreIoError, "read failed", "path", path_text(path));
   }
   return bytes;
 }
@@ -168,7 +209,7 @@ Result<void> write_file_bytes(const std::filesystem::path& path,
   std::FILE* file = *opened;
   if (!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size()) {
     std::fclose(file);
-    return Status::error(ErrorCode::StoreIoError, "write failed", "path", path.string());
+    return Status::error(ErrorCode::StoreIoError, "write failed", "path", path_text(path));
   }
   Result<void> flushed = flush_stream(file);
   std::fclose(file);
@@ -200,7 +241,7 @@ Result<void> atomic_replace_path(const std::filesystem::path& source,
                            !blocked;
     if (!transient || attempt >= 100) {
       return Status::error(ErrorCode::StoreIoError, "atomic replace failed", "target",
-                           target.string(), "code", static_cast<std::uint64_t>(error));
+                           path_text(target), "code", static_cast<std::uint64_t>(error));
     }
     ::Sleep(20);
   }
@@ -209,10 +250,30 @@ Result<void> atomic_replace_path(const std::filesystem::path& source,
   std::filesystem::rename(source, target, code);
   if (code) {
     return Status::error(ErrorCode::StoreIoError, "atomic replace failed", "target",
-                         target.string(), "error", code.message());
+                         path_text(target), "error", code.message());
   }
   return Result<void>();
 #endif
+}
+
+Result<void> publish_file_bytes(const std::filesystem::path& target, const wchar_t* tag,
+                                std::span<const std::uint8_t> bytes) {
+  const std::filesystem::path staged = temporary_path(target.parent_path(), tag);
+  const auto publish = [&]() -> Result<void> {
+    CF_TRY(write_file_bytes(staged, bytes));
+    CF_TRY_ASSIGN(readback, read_file_bytes(staged));
+    if (!std::equal(readback.begin(), readback.end(), bytes.begin(), bytes.end())) {
+      return Status::error(ErrorCode::StoreIoError, "store file read-back mismatch", "path",
+                           path_text(target));
+    }
+    return atomic_replace_path(staged, target);
+  };
+  const Result<void> published = publish();
+  if (!published.has_value()) {
+    std::error_code ignored;
+    std::filesystem::remove(staged, ignored);
+  }
+  return published;
 }
 
 bool is_reparse_point_path(const std::filesystem::path& path) {
@@ -270,7 +331,7 @@ void cleanup_temporary_files(const std::filesystem::path& directory) {
     if (++inspected > 1024) {
       return;
     }
-    const std::string name = entry.path().filename().string();
+    const std::string name = path_text(entry.path().filename());
     if (name.find(".tmp-") == std::string::npos) {
       continue;
     }
@@ -446,6 +507,35 @@ Result<CommitSequence> parse_guard_bytes(std::span<const std::uint8_t> bytes,
   return CommitSequence::from_value(get_u64(bytes, 16));
 }
 
+namespace {
+
+/// True when the unreadable record at the start of \p rest is not the end of the
+/// log: an interrupted append is the last thing in it. Committed records after
+/// the damage would be lost if it were taken for a torn tail.
+[[nodiscard]] bool damaged_before_the_end(std::span<const std::uint8_t> rest,
+                                          std::uint64_t last_sequence) {
+  constexpr std::size_t kHeader = RecordFrame::kHeaderBytes;
+  const auto header_intact = [&rest](std::size_t at) {
+    return rest.size() - at >= kHeader && get_u32(rest, at) == get_u32(kRecordMagicBytes, 0) &&
+           crc32(rest.subspan(at + 4, 16)) == get_u32(rest, at + 20);
+  };
+  if (header_intact(0) && rest.size() - kHeader > get_u32(rest, 4)) {
+    return true;  // a complete record with a damaged payload, and more after it
+  }
+  for (std::size_t at = 1; at + kHeader <= rest.size(); ++at) {
+    if (!header_intact(at)) {
+      continue;
+    }
+    const Result<RecordFrame> later = RecordFrame::decode(rest.subspan(at));
+    if (later.has_value() && later->sequence.value() > last_sequence) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 Result<WalScan> scan_wal(std::span<const std::uint8_t> bytes, FailoverDomainId domain,
                          std::uint32_t max_record_bytes) {
   CF_TRY(check_wal_header_bytes(bytes, domain));
@@ -457,8 +547,19 @@ Result<WalScan> scan_wal(std::span<const std::uint8_t> bytes, FailoverDomainId d
     Result<RecordFrame> frame =
         RecordFrame::decode(bytes.subspan(static_cast<std::size_t>(offset), remaining));
     if (!frame.has_value()) {
-      // The first unreadable record is the logical end of the log: an
-      // interrupted append. Nothing after it is ever considered.
+      if (frame.status().code() == ErrorCode::InvalidEnumValue) {
+        // The record is intact and its type is not known here: a later version
+        // wrote it. Dropping it would drop a commit.
+        return Status::error(ErrorCode::StoreVersionUnsupported,
+                             "write-ahead log holds a record type this version does not know",
+                             "offset", offset);
+      }
+      if (damaged_before_the_end(bytes.subspan(static_cast<std::size_t>(offset), remaining),
+                                 scan.last_sequence)) {
+        return Status::error(ErrorCode::StoreCorrupt,
+                             "write-ahead log is damaged before its last record", "offset", offset);
+      }
+      // The unreadable record is the end of the log: an interrupted append.
       scan.tore = true;
       scan.discarded_tail_bytes = remaining;
       break;

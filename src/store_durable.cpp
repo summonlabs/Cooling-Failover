@@ -46,7 +46,7 @@ Result<std::unique_ptr<DurableStore>> DurableStore::open(const StoreOptions& opt
   }
   if (detail::is_reparse_point_path(directory)) {
     return Status::error(ErrorCode::PathReparsePoint, "domain store directory is a reparse point",
-                         "path", directory.string());
+                         "path", detail::path_text(directory));
   }
 
   CF_TRY_ASSIGN(lock, WriterLock::acquire(directory / kLockName));
@@ -73,18 +73,16 @@ Result<void> DurableStore::finalize_open(const StoreOptions& options) {
     Encoder encoder;
     encoder.u32(kStoreFormatVersion);
     encoder.id(domain_);
-    encoder.text(directory_.string());
+    encoder.text(detail::path_text(directory_));
     encoder.u64(detail::process_identifier());
     encoder.u64(detail::process_start_marker());
     const Digest identity = encoder.finish_digest();
     const std::vector<std::uint8_t> meta =
         detail::make_meta_bytes(domain_, Tick::from_value(0), identity);
-    CF_TRY(detail::write_file_bytes(meta_path, meta));
-    CF_TRY_ASSIGN(readback, detail::read_file_bytes(meta_path));
-    if (readback != meta) {
-      return Status::error(ErrorCode::StoreIoError, "store metadata read-back mismatch");
-    }
-    store_identity_ = identity;
+    CF_TRY(detail::publish_file_bytes(meta_path, L"meta", meta));
+    // The identity is what the metadata records: every later open reads it there.
+    CF_TRY_ASSIGN(recorded, detail::parse_meta_bytes(meta, domain_));
+    store_identity_ = recorded;
     recovery_.created = true;
   }
 
@@ -105,11 +103,7 @@ Result<void> DurableStore::finalize_open(const StoreOptions& options) {
   const std::filesystem::path wal_path = directory_ / kWalName;
   if (!std::filesystem::exists(wal_path)) {
     const std::vector<std::uint8_t> header = detail::make_wal_header_bytes(domain_);
-    CF_TRY(detail::write_file_bytes(wal_path, header));
-    CF_TRY_ASSIGN(readback, detail::read_file_bytes(wal_path));
-    if (readback != header) {
-      return Status::error(ErrorCode::StoreIoError, "write-ahead log read-back mismatch");
-    }
+    CF_TRY(detail::publish_file_bytes(wal_path, L"wal", header));
   }
 
   detail::WalScan scan;
@@ -205,22 +199,20 @@ Result<CommitSequence> DurableStore::append(RecordType type, std::span<const std
   CF_TRY_ASSIGN(sequence, last_commit_.next());
   const std::vector<std::uint8_t> frame = RecordFrame::encode(type, sequence, payload);
   const std::uint64_t offset = wal_write_offset_;
-
-  if (std::fwrite(frame.data(), 1, frame.size(), wal_) != frame.size()) {
-    return Status::error(ErrorCode::StoreIoError, "record write failed");
+  if (offset + frame.size() > detail::kMaxStoreFileBytes) {
+    return Status::error(ErrorCode::StoreLimitExceeded,
+                         "write-ahead log reached the size a load accepts", "bytes", offset);
   }
-  if (options_.flush_on_commit) {
-    CF_TRY(detail::flush_stream(wal_));
-  } else if (std::fflush(wal_) != 0) {
-    return Status::error(ErrorCode::StoreIoError, "record flush failed");
-  }
-
-  if (options_.verify_readback) {
-    CF_TRY_ASSIGN(readback, detail::read_stream_range(wal_, offset, frame.size()));
-    if (readback != frame) {
-      return Status::error(ErrorCode::StoreIoError, "record read-back verification failed",
-                           "offset", offset);
+  const Result<void> written = write_record(frame, offset);
+  if (!written.has_value()) {
+    // The commit is reported as failed, so its bytes must not be replayed by the
+    // next load. A log they cannot be taken out of accepts no further commit.
+    std::clearerr(wal_);
+    if (!truncate_wal_to(offset).has_value() || !seek_wal(offset).has_value()) {
+      std::fclose(wal_);
+      wal_ = nullptr;
     }
+    return written.status();
   }
 
   // Commit point: the record is durable and its bytes read back identically.
@@ -241,12 +233,46 @@ Result<CommitSequence> DurableStore::append(RecordType type, std::span<const std
   return last_commit_;
 }
 
+Result<void> DurableStore::seek_wal(std::uint64_t offset) {
+#ifdef _WIN32
+  if (::_fseeki64(wal_, static_cast<__int64>(offset), SEEK_SET) != 0) {
+#else
+  if (::fseeko(wal_, static_cast<off_t>(offset), SEEK_SET) != 0) {
+#endif
+    return Status::error(ErrorCode::StoreIoError, "write-ahead log could not be positioned");
+  }
+  return Result<void>();
+}
+
+Result<void> DurableStore::write_record(std::span<const std::uint8_t> frame,
+                                        std::uint64_t offset) {
+  // The stream was read last: a write needs a seek in between.
+  CF_TRY(seek_wal(offset));
+  if (std::fwrite(frame.data(), 1, frame.size(), wal_) != frame.size()) {
+    return Status::error(ErrorCode::StoreIoError, "record write failed");
+  }
+  if (options_.flush_on_commit) {
+    CF_TRY(detail::flush_stream(wal_));
+  } else if (std::fflush(wal_) != 0) {
+    return Status::error(ErrorCode::StoreIoError, "record flush failed");
+  }
+  if (options_.verify_readback) {
+    CF_TRY_ASSIGN(readback, detail::read_stream_range(wal_, offset, frame.size()));
+    if (!std::equal(readback.begin(), readback.end(), frame.begin(), frame.end())) {
+      return Status::error(ErrorCode::StoreIoError, "record read-back verification failed",
+                           "offset", offset);
+    }
+  }
+  return Result<void>();
+}
+
 Result<void> DurableStore::checkpoint(std::span<const std::uint8_t> payload) {
   if (wal_ == nullptr) {
     return Status::error(ErrorCode::StoreClosed, "store is not open");
   }
-  if (payload.size() > options_.max_record_bytes) {
-    return Status::error(ErrorCode::BoundsExceeded, "snapshot payload exceeds the configured bound");
+  // max_record_bytes bounds one record. A snapshot holds the whole state.
+  if (payload.size() > detail::kMaxStoreFileBytes - detail::kSnapshotHeaderBytes) {
+    return Status::error(ErrorCode::BoundsExceeded, "snapshot payload exceeds the size a load accepts");
   }
 
   const std::vector<std::uint8_t> snapshot_bytes =
@@ -322,8 +348,10 @@ Result<void> DurableStore::checkpoint(std::span<const std::uint8_t> payload) {
   }
   wal_write_offset_ = detail::kWalHeaderBytes;
   wal_records_ = 0;
-  commits_since_guard_ = 0;
-  CF_TRY(publish_guard());
+  // The checkpoint is done. A guard a reader holds now is owed to the next commit.
+  if (!publish_guard().has_value()) {
+    commits_since_guard_ = options_.rollback_guard_every;
+  }
   return Result<void>();
 }
 
@@ -344,7 +372,12 @@ Result<void> DurableStore::publish_guard() {
   const std::filesystem::path guard_path = directory_ / kGuardName;
   const std::filesystem::path guard_temp = detail::temporary_path(directory_, L"guard");
   CF_TRY(detail::write_file_bytes(guard_temp, detail::make_guard_bytes(domain_, last_commit_)));
-  CF_TRY(detail::atomic_replace_path(guard_temp, guard_path));
+  const Result<void> replaced = detail::atomic_replace_path(guard_temp, guard_path);
+  if (!replaced.has_value()) {
+    std::error_code ignored;
+    std::filesystem::remove(guard_temp, ignored);
+    return replaced.status();
+  }
   commits_since_guard_ = 0;
   return Result<void>();
 }

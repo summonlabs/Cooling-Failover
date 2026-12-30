@@ -110,11 +110,13 @@ bool is_known_record_type(std::uint16_t raw) noexcept {
     case RecordType::TopologyImported:
     case RecordType::CapacityRecorded:
     case RecordType::HealthRecorded:
+    case RecordType::EvidenceSetRestored:
     case RecordType::AuthorityRecorded:
     case RecordType::PolicyInstalled:
     case RecordType::ObligationsInstalled:
     case RecordType::PlanCreated:
     case RecordType::PlanStateChanged:
+    case RecordType::PlanRequestsRetained:
     case RecordType::CommandRecorded:
     case RecordType::ObservationRecorded:
     case RecordType::AttemptRecorded:
@@ -129,7 +131,7 @@ bool is_known_record_type(std::uint16_t raw) noexcept {
 // ---------------------------------------------------------------------------
 
 Result<std::filesystem::path> prepare_store_root(const std::filesystem::path& root) {
-  const std::string raw = root.string();
+  const std::string raw = detail::path_text(root);
   if (raw.empty()) {
     return Status::error(ErrorCode::InvalidPath, "store root is empty");
   }
@@ -184,7 +186,10 @@ Result<std::filesystem::path> prepare_store_root(const std::filesystem::path& ro
                            "store root contains a relative traversal component", "component",
                            component);
     }
-    if (component.size() > kMaxPathComponentChars) {
+    const auto characters = std::count_if(component.begin(), component.end(), [](char c) {
+      return (static_cast<unsigned char>(c) & 0xC0U) != 0x80U;  // not a UTF-8 continuation
+    });
+    if (static_cast<std::size_t>(characters) > kMaxPathComponentChars) {
       return Status::error(ErrorCode::PathTooLong, "store root component is too long", "component",
                            component);
     }
@@ -222,14 +227,11 @@ Result<std::filesystem::path> prepare_store_root(const std::filesystem::path& ro
   std::filesystem::path walked;
   for (const std::filesystem::path& part : requested) {
     walked /= part;
-    std::error_code exists_code;
-    if (std::filesystem::exists(walked, exists_code) && !exists_code) {
-      if (detail::is_reparse_point_path(walked)) {
-        return Status::error(ErrorCode::PathReparsePoint, "store root traverses a reparse point",
-                             "component", walked.string());
-      }
-    } else {
-      break;
+    // Every part is asked, whether it "exists" or not: a link whose target is gone
+    // does not, and neither does a bare drive with some standard libraries.
+    if (detail::is_reparse_point_path(walked)) {
+      return Status::error(ErrorCode::PathReparsePoint, "store root traverses a reparse point",
+                           "component", detail::path_text(walked));
     }
   }
 
@@ -240,7 +242,7 @@ Result<std::filesystem::path> prepare_store_root(const std::filesystem::path& ro
   }
   if (!std::filesystem::is_directory(requested, code) || code) {
     return Status::error(ErrorCode::InvalidPath, "store root is not a directory", "path",
-                         requested.string());
+                         detail::path_text(requested));
   }
 
   const std::filesystem::path canonical = std::filesystem::weakly_canonical(requested, code);
@@ -292,7 +294,8 @@ Result<RecordFrame> RecordFrame::decode(std::span<const std::uint8_t> bytes) {
   if (body_len < 2) {
     return Status::error(ErrorCode::StoreCorrupt, "record payload is too short to hold its type");
   }
-  if (body_len > kMaxBlobBytes) {
+  // The record type is in front of a payload of up to kMaxBlobBytes.
+  if (body_len > kMaxBlobBytes + 2) {
     return Status::error(ErrorCode::StoreCorrupt, "record payload declares an impossible length",
                          "declared", static_cast<std::uint64_t>(body_len));
   }
@@ -370,10 +373,10 @@ Result<WriterLock> WriterLock::acquire(const std::filesystem::path& lock_path) {
     const DWORD error = ::GetLastError();
     if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) {
       return Status::error(ErrorCode::StoreLocked, "another writer holds this domain store", "path",
-                           lock_path.string());
+                           detail::path_text(lock_path));
     }
     return Status::error(ErrorCode::StoreIoError, "writer lock could not be opened", "path",
-                         lock_path.string(), "code", static_cast<std::uint64_t>(error));
+                         detail::path_text(lock_path), "code", static_cast<std::uint64_t>(error));
   }
   const std::wstring final_path = canonical_of_handle(handle);
   std::error_code code;
@@ -383,31 +386,31 @@ Result<WriterLock> WriterLock::acquire(const std::filesystem::path& lock_path) {
     ::CloseHandle(handle);
     return Status::error(ErrorCode::PathAmbiguous,
                          "writer lock canonical path does not match the requested path",
-                         "requested", lock_path.string());
+                         "requested", detail::path_text(lock_path));
   }
   lock.handle_ = handle;
   lock.process_id_ = static_cast<std::uint32_t>(::GetCurrentProcessId());
-  lock.canonical_path_ = expected.string();
+  lock.canonical_path_ = detail::path_text(expected);
 #else
   const int descriptor = ::open(lock_path.string().c_str(), O_RDWR | O_CREAT, 0600);
   if (descriptor < 0) {
     return Status::error(ErrorCode::StoreIoError, "writer lock could not be opened", "path",
-                         lock_path.string());
+                         detail::path_text(lock_path));
   }
   if (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
     ::close(descriptor);
     if (errno == EWOULDBLOCK || errno == EAGAIN) {
       return Status::error(ErrorCode::StoreLocked, "another writer holds this domain store", "path",
-                           lock_path.string());
+                           detail::path_text(lock_path));
     }
     return Status::error(ErrorCode::StoreIoError, "writer lock could not be taken", "path",
-                         lock_path.string());
+                         detail::path_text(lock_path));
   }
   lock.handle_ = reinterpret_cast<void*>(static_cast<std::intptr_t>(descriptor));
   lock.process_id_ = static_cast<std::uint32_t>(::getpid());
   std::error_code code;
   const std::filesystem::path expected = std::filesystem::weakly_canonical(lock_path, code);
-  lock.canonical_path_ = code ? lock_path.string() : expected.string();
+  lock.canonical_path_ = code ? detail::path_text(lock_path) : detail::path_text(expected);
 #endif
 
   Encoder encoder;

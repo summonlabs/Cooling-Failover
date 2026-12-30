@@ -17,14 +17,30 @@ namespace {
 
 const ControlPlaneEpoch kEpoch = ControlPlaneEpoch::from_value(1);
 
+/// Copies a tree file by file: a recursive std::filesystem::copy into an existing
+/// directory is refused by some standard libraries.
+void copy_tree(const std::filesystem::path& from, const std::filesystem::path& to,
+               std::error_code& code) {
+  std::filesystem::create_directories(to, code);
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(from)) {
+    const std::filesystem::path target = to / entry.path().lexically_relative(from);
+    if (entry.is_directory()) {
+      std::filesystem::create_directories(target, code);
+    } else {
+      std::filesystem::create_directories(target.parent_path(), code);
+      std::filesystem::copy_file(entry.path(), target, code);
+    }
+    if (code) {
+      return;
+    }
+  }
+}
+
 void copy_directory(const std::filesystem::path& from, const std::filesystem::path& to) {
   std::error_code code;
   std::filesystem::remove_all(to, code);
   std::filesystem::create_directories(to, code);
-  std::filesystem::copy(from, to,
-                        std::filesystem::copy_options::recursive |
-                            std::filesystem::copy_options::overwrite_existing,
-                        code);
+  copy_tree(from, to, code);
   CF_CHECK_MSG(!code, "directory copy failed: " + code.message());
 }
 
@@ -66,10 +82,7 @@ void restore_directory(const std::filesystem::path& from, const std::filesystem:
   std::error_code code;
   std::filesystem::remove_all(to, code);
   std::filesystem::create_directories(to.parent_path(), code);
-  std::filesystem::copy(from, to,
-                        std::filesystem::copy_options::recursive |
-                            std::filesystem::copy_options::overwrite_existing,
-                        code);
+  copy_tree(from, to, code);
   CF_CHECK_MSG(!code, "directory restore failed: " + code.message());
 }
 
@@ -352,6 +365,7 @@ CF_TEST(Persistence, CheckpointCrashWindowResolvesToTheSnapshotGeneration) {
 
   // Crash window: the snapshot was published but the write-ahead log still
   // holds the superseded records.
+  std::filesystem::remove(wal_path(dir.root(), domain), code);
   std::filesystem::copy_file(saved_wal, wal_path(dir.root(), domain),
                              std::filesystem::copy_options::overwrite_existing, code);
   CF_CHECK_MSG(!code, "wal restore failed");

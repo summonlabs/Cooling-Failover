@@ -40,8 +40,10 @@ enum class RecordType : std::uint16_t {
   AuthorityRecorded = 15,
   PolicyInstalled = 16,
   ObligationsInstalled = 17,
+  EvidenceSetRestored = 18,   ///< snapshots only: evidence-set generation and logical time
   PlanCreated = 20,
   PlanStateChanged = 21,
+  PlanRequestsRetained = 22,  ///< snapshots only: requests whose plan is no longer retained
   CommandRecorded = 30,
   ObservationRecorded = 31,
   AttemptRecorded = 32,
@@ -167,6 +169,9 @@ class CF_API DurableStore {
 
   [[nodiscard]] Result<void> finalize_open(const StoreOptions& options);
   [[nodiscard]] Result<void> write_all(const std::uint8_t* data, std::size_t size);
+  [[nodiscard]] Result<void> seek_wal(std::uint64_t offset);
+  [[nodiscard]] Result<void> write_record(std::span<const std::uint8_t> frame,
+                                          std::uint64_t offset);
   [[nodiscard]] Result<void> flush();
   [[nodiscard]] Result<void> publish_guard();
   [[nodiscard]] Result<void> truncate_wal_to(std::uint64_t offset);

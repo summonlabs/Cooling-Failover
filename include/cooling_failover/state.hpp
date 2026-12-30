@@ -64,6 +64,10 @@ struct CF_API DomainState {
   Tick last_tick{};
   bool recovered{false};
 
+  /// Streak of every single source. The streak of a group in streaks is that of
+  /// its weakest member.
+  std::map<CoolingSourceId, HealthStreak> source_streaks{};
+
   /// Bumps the revision and the evidence-set generation after an accepted
   /// mutation that changed imported evidence.
   void touch_evidence(Tick now);
@@ -77,6 +81,11 @@ struct CF_API DomainState {
 [[nodiscard]] CF_API Result<void> apply_event(DomainState& state, RecordType type,
                                               std::span<const std::uint8_t> payload,
                                               bool recovering);
+
+/// Keeps the retained plans, attempts, commands and observations within their
+/// bounds. The oldest closed plan goes first, with its attempts and commands; its
+/// request identity stays, so that a late retry is not taken for a new request.
+CF_API void enforce_retention(DomainState& state, std::uint32_t max_observations);
 
 /// Encodes the complete state as a compacted event stream that rebuilds it from
 /// an empty state. Used for snapshot publication.

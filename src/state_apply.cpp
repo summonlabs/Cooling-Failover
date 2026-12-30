@@ -463,11 +463,132 @@ template <class Enum>
   return attempt;
 }
 
+/// Counts one health observation of a source, and derives the streak of its group
+/// from the weakest member: a group is healthy when all of it is.
+void count_health(DomainState& state, const SourceHealthEvidence& evidence) {
+  const auto described =
+      std::find_if(state.topology.sources.begin(), state.topology.sources.end(),
+                   [&](const SourceDescriptor& source) { return source.source == evidence.source; });
+  if (described == state.topology.sources.end()) {
+    return;
+  }
+  const auto current = [&state](const HealthStreak& streak) {
+    return streak.topology == state.topology.generation &&
+           streak.capacity == state.capacity.generation;
+  };
+  HealthStreak& own = state.source_streaks[evidence.source];
+  if (evidence.state != HealthState::Healthy) {
+    own.consecutive_healthy = 0;
+    own.streak_started_at = evidence.stamp.observed_at;
+  } else if (own.consecutive_healthy == 0 || !current(own)) {
+    own.consecutive_healthy = 1;
+    own.streak_started_at = evidence.stamp.observed_at;
+  } else {
+    ++own.consecutive_healthy;
+  }
+  own.group = described->group;
+  own.last_observed_at = evidence.stamp.observed_at;
+  own.topology = state.topology.generation;
+  own.capacity = state.capacity.generation;
+
+  HealthStreak group = own;
+  for (CoolingSourceId member : state.topology.members_of(described->group)) {
+    const auto it = state.source_streaks.find(member);
+    if (it == state.source_streaks.end() || !current(it->second)) {
+      group.consecutive_healthy = 0;
+      continue;
+    }
+    group.consecutive_healthy = std::min(group.consecutive_healthy, it->second.consecutive_healthy);
+    group.streak_started_at = std::max(group.streak_started_at, it->second.streak_started_at);
+  }
+  state.streaks[described->group] = group;
+}
+
+/// Adds one completed transition to the history, once for each plan.
+void record_transition(DomainState& state, const TransitionRecord& record) {
+  for (const TransitionRecord& known : state.transitions) {
+    if (known.plan == record.plan) {
+      return;
+    }
+  }
+  state.transitions.push_back(record);
+  while (state.transitions.size() > kMaxTransitionHistory) {
+    state.transitions.erase(state.transitions.begin());
+  }
+}
+
+[[nodiscard]] std::string fenced_detail(FenceReason reason) {
+  return std::string("plan fenced: ") + to_string(reason);
+}
+
 void refresh_evidence(DomainState& state, Tick now) {
   state.touch_evidence(now);
 }
 
 }  // namespace
+
+void enforce_retention(DomainState& state, std::uint32_t max_observations) {
+  while (state.plans.size() > kMaxRetainedPlans || state.commands.size() > kMaxRetainedCommands) {
+    auto oldest = state.plans.end();
+    for (auto it = state.plans.begin(); it != state.plans.end(); ++it) {
+      if (it->second.state != PlanState::Active &&
+          (oldest == state.plans.end() ||
+           it->second.revision_at_creation.is_before(oldest->second.revision_at_creation))) {
+        oldest = it;
+      }
+    }
+    if (oldest == state.plans.end()) {
+      break;
+    }
+    const PlanId plan = oldest->first;
+    std::erase_if(state.attempts, [&](const auto& entry) { return entry.second.plan == plan; });
+    std::erase_if(state.commands, [&](const auto& entry) {
+      if (entry.second.plan == plan) {
+        state.idempotency.erase(entry.second.key);
+        return true;
+      }
+      return false;
+    });
+    state.plans.erase(oldest);
+  }
+  while (state.attempts.size() > kMaxRetainedAttempts) {
+    // An attempt its commands name is needed to answer for them; the others are
+    // repetitions that issued nothing.
+    std::set<AttemptId> named;
+    for (const auto& entry : state.commands) {
+      named.insert(entry.second.attempt);
+    }
+    auto oldest = state.attempts.end();
+    const auto goes_before = [&named](const TransitionAttempt& left, const TransitionAttempt& right) {
+      const bool left_named = named.count(left.id) != 0;
+      const bool right_named = named.count(right.id) != 0;
+      if (left_named != right_named) {
+        return right_named;
+      }
+      return left.revision_at_issue.is_before(right.revision_at_issue);
+    };
+    for (auto it = state.attempts.begin(); it != state.attempts.end(); ++it) {
+      if (attempt_state_is_terminal(it->second.state) &&
+          (oldest == state.attempts.end() || goes_before(it->second, oldest->second))) {
+        oldest = it;
+      }
+    }
+    if (oldest == state.attempts.end()) {
+      break;
+    }
+    state.attempts.erase(oldest);
+  }
+  const std::size_t observations =
+      max_observations == 0 ? kMaxRetainedObservations
+                            : std::min(max_observations, kMaxRetainedObservations);
+  if (state.observation_order.size() > observations) {
+    const auto end = state.observation_order.end() - static_cast<std::ptrdiff_t>(observations);
+    for (auto it = state.observation_order.begin(); it != end; ++it) {
+      state.observations.erase(*it);
+    }
+    state.observation_order.erase(state.observation_order.begin(), end);
+  }
+}
 
 Result<void> apply_event(DomainState& state, RecordType type, std::span<const std::uint8_t> payload,
                          bool recovering) {
@@ -533,37 +654,21 @@ Result<void> apply_event(DomainState& state, RecordType type, std::span<const st
         // Health streaks are dynamic observations. Recovered state must re-earn
         // them from current evidence before recovery can be eligible.
         state.streaks.clear();
+        state.source_streaks.clear();
       } else if (state.has_topology) {
-        for (const SourceGroupDescriptor& group : state.topology.groups) {
-          const std::vector<CoolingSourceId> members = state.topology.members_of(group.group);
-          if (std::find(members.begin(), members.end(), evidence.source) == members.end()) {
-            continue;
-          }
-          HealthStreak& streak = state.streaks[group.group];
-          const bool generation_changed =
-              !(streak.topology == state.topology.generation) ||
-              !(streak.capacity == state.capacity.generation);
-          if (evidence.state == HealthState::Healthy) {
-            if (generation_changed || streak.consecutive_healthy == 0) {
-              streak.consecutive_healthy = 1;
-              streak.streak_started_at = evidence.stamp.observed_at;
-            } else {
-              ++streak.consecutive_healthy;
-            }
-          } else {
-            streak.consecutive_healthy = 0;
-            streak.streak_started_at = evidence.stamp.observed_at;
-          }
-          streak.group = group.group;
-          streak.last_observed_at = evidence.stamp.observed_at;
-          streak.topology = state.topology.generation;
-          streak.capacity = state.capacity.generation;
-        }
+        count_health(state, evidence);
       }
       refresh_evidence(state, event_tick);
       break;
     }
 
+    case RecordType::EvidenceSetRestored: {
+      const EvidenceSetGeneration generation = decoder.generation<EvidenceSetGenerationTag>();
+      event_tick = decoder.tick();
+      CF_TRY(decoder.require_end("evidence set"));
+      state.evidence_generation = generation;
+      break;
+    }
     case RecordType::AuthorityRecorded: {
       ServiceAuthorityEvidence evidence;
       CF_TRY_ASSIGN(stamp, read_stamp(decoder));
@@ -676,9 +781,26 @@ Result<void> apply_event(DomainState& state, RecordType type, std::span<const st
       if (it == state.plans.end()) {
         return Status::error(ErrorCode::StoreCorrupt, "plan state change references an unknown plan");
       }
+      if (plan_state == PlanState::Completed && it->second.state != PlanState::Completed) {
+        // The transition belongs to the completion: a crash between the two
+        // records must not hide it from the oscillation guard.
+        record_transition(state, TransitionRecord{plan_id, it->second.kind, it->second.incumbent,
+                                                  it->second.target, event_tick});
+      }
       it->second.state = plan_state;
       it->second.fence_reason = reason;
       it->second.fenced_at = event_tick;
+      if (plan_state == PlanState::Fenced) {
+        // Every attempt in flight for the plan is fenced with it, by whatever way
+        // the plan was fenced.
+        for (auto& entry : state.attempts) {
+          if (entry.second.plan == plan_id && !attempt_state_is_terminal(entry.second.state)) {
+            entry.second.state = AttemptState::Fenced;
+            entry.second.updated_at = event_tick;
+            entry.second.detail = fenced_detail(reason);
+          }
+        }
+      }
       if (state.active_plan == plan_id) {
         state.active_plan = PlanId::nil();
         state.active_attempt = AttemptId::nil();
@@ -686,6 +808,19 @@ Result<void> apply_event(DomainState& state, RecordType type, std::span<const st
       break;
     }
 
+    case RecordType::PlanRequestsRetained: {
+      const std::size_t count = decoder.count();
+      for (std::size_t index = 0; index < count && decoder.ok(); ++index) {
+        const RequestId request = decoder.id<RequestTag>();
+        const Digest fingerprint = decoder.digest();
+        const PlanId plan = decoder.id<PlanTag>();
+        if (decoder.ok()) {
+          state.plan_requests.emplace(request, std::make_pair(fingerprint, plan));
+        }
+      }
+      CF_TRY(decoder.require_end("retained plan requests"));
+      break;
+    }
     case RecordType::CommandRecorded: {
       CommandRecord command;
       command.id = decoder.id<CommandTag>();
@@ -776,15 +911,22 @@ Result<void> apply_event(DomainState& state, RecordType type, std::span<const st
       CF_TRY_ASSIGN(attempt, read_attempt(decoder));
       CF_TRY(decoder.require_end("transition attempt"));
       event_tick = attempt.updated_at;
+      const auto owner = state.plans.find(attempt.plan);
       if (recovering && !attempt_state_is_terminal(attempt.state)) {
-        attempt.state = AttemptState::Interrupted;
-        attempt.detail = "recovered from durable state; re-verification required";
+        if (owner != state.plans.end() && owner->second.state == PlanState::Fenced) {
+          attempt.state = AttemptState::Fenced;
+          attempt.detail = fenced_detail(owner->second.fence_reason);
+        } else {
+          attempt.state = AttemptState::Interrupted;
+          attempt.detail = "recovered from durable state; re-verification required";
+        }
       }
       if (attempt_state_is_terminal(attempt.state)) {
         if (state.active_attempt == attempt.id) {
           state.active_attempt = AttemptId::nil();
         }
-      } else {
+      } else if (owner != state.plans.end() && owner->second.state == PlanState::Active) {
+        // An attempt of a closed plan never takes the domain's plan slot.
         state.active_attempt = attempt.id;
         state.active_plan = attempt.plan;
       }
@@ -804,10 +946,7 @@ Result<void> apply_event(DomainState& state, RecordType type, std::span<const st
       event_tick = decoder.tick();
       record.at = event_tick;
       CF_TRY(decoder.require_end("transition record"));
-      state.transitions.push_back(record);
-      while (state.transitions.size() > kMaxTransitionHistory) {
-        state.transitions.erase(state.transitions.begin());
-      }
+      record_transition(state, record);
       break;
     }
   }

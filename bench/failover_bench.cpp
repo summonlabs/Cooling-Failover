@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cf = cooling_failover;
@@ -62,7 +63,13 @@ int main(int argc, char** argv) {
 
   const cf::FailoverDomainId domain = cf::FailoverDomainId::from_value(0xBEEF0001);
   const cf::ControlPlaneEpoch epoch = cf::ControlPlaneEpoch::from_value(1);
-  SyntheticFacility facility(two_group_plant(domain));
+  // Every iteration moves the service at once, so the policy asks for one healthy
+  // observation, no dwell and no pause between transitions.
+  SyntheticSpec spec = two_group_plant(domain);
+  spec.policy.recovery_consecutive_healthy = 1;
+  spec.policy.recovery_dwell_ticks = 0;
+  spec.policy.max_transitions_per_window = 0;
+  SyntheticFacility facility(std::move(spec));
   SyntheticControlRuntime airflow(cf::OwnerSystem::AirflowControl, "bench-airflow");
   SyntheticControlRuntime liquid(cf::OwnerSystem::LiquidCoolingControl, "bench-liquid");
 

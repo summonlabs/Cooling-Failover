@@ -250,6 +250,9 @@ or run the suites directly:
     build/release/tests/test_bounds
     build/release/tests/test_adversarial
 
+`build/release/tests/contract/test_contract_*` holds one program per promise of this
+document; `--case <name>` runs one of its cases alone.
+
 `tests/cf_test_child` is a helper executable used by the out-of-process tests. It is never
 run directly.
 

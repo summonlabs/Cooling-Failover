@@ -145,6 +145,8 @@ struct CF_API FailoverCandidate {
   std::vector<EligibilityCause> causes{};
   std::vector<ReserveAllocation> allocations{};
   std::uint32_t rank{0};
+  /// Allocated blocks the arrangement's own groups contain.
+  std::uint32_t owned_allocations{0};
 
   [[nodiscard]] bool is_eligible() const noexcept { return state == EligibilityState::Eligible; }
 };

@@ -28,6 +28,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(COOLING_FAILOVER_BUILD_SHARED)
   set(COOLING_FAILOVER_LIBRARY_TYPE SHARED)
+  if(WIN32)
+    # Windows looks for a DLL beside the program.
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
+  endif()
 else()
   set(COOLING_FAILOVER_LIBRARY_TYPE STATIC)
 endif()
@@ -124,6 +128,7 @@ set_target_properties(
   PROPERTIES VERSION ${PROJECT_VERSION}
              SOVERSION ${PROJECT_VERSION_MAJOR}
              OUTPUT_NAME cooling_failover
+             WINDOWS_EXPORT_ALL_SYMBOLS ON
              CXX_VISIBILITY_PRESET hidden
              VISIBILITY_INLINES_HIDDEN ON)
 

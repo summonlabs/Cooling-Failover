@@ -14,11 +14,6 @@ std::vector<std::uint8_t> bytes_of(const std::string& text) {
   return std::vector<std::uint8_t>(text.begin(), text.end());
 }
 
-std::string hex_of(std::string_view text) {
-  return to_hex(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()),
-                                              text.size()));
-}
-
 }  // namespace
 
 CF_TEST(Ids, RoundTripAndCanonicalRendering) {
